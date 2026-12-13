@@ -987,6 +987,9 @@ export type MailboxInbox = {
   messages: MailboxMessageSummary[];
 };
 
+export type MailboxFolderKind = import("./mailboxFolders").MailboxFolderKind;
+export type MailboxFolderInfo = import("./mailboxFolders").MailboxFolderInfo;
+
 export type MailboxAttachment = {
   filename: string;
   contentType: string;
@@ -1015,19 +1018,26 @@ export const mailboxApi = {
     request<{ success: boolean; messages?: number; unseen?: number; error?: string }>(
       'mailbox.php', 'POST', undefined, { action: 'test_connection', id: String(id) },
     ),
-  inbox: (id: number, opts?: { folder?: string; limit?: number }) =>
+  folders: (id: number) =>
+    request<{ folders: MailboxFolderInfo[] }>('mailbox.php', 'GET', undefined, {
+      action: 'folders',
+      id: String(id),
+    }),
+  inbox: (id: number, opts?: { folder?: string; folderKind?: MailboxFolderKind; limit?: number }) =>
     request<MailboxInbox>('mailbox.php', 'GET', undefined, {
       action: 'inbox',
       id: String(id),
       ...(opts?.folder ? { folder: opts.folder } : {}),
+      ...(opts?.folderKind ? { folder_kind: opts.folderKind } : {}),
       ...(opts?.limit ? { limit: String(opts.limit) } : {}),
     }),
-  message: (id: number, uid: number, folder?: string) =>
+  message: (id: number, uid: number, opts?: { folder?: string; folderKind?: MailboxFolderKind }) =>
     request<MailboxMessageDetail>('mailbox.php', 'GET', undefined, {
       action: 'message',
       id: String(id),
       uid: String(uid),
-      ...(folder ? { folder } : {}),
+      ...(opts?.folder ? { folder: opts.folder } : {}),
+      ...(opts?.folderKind ? { folder_kind: opts.folderKind } : {}),
     }),
   send: async (id: number, payload: {
     to: string;
@@ -1075,13 +1085,14 @@ export const mailboxApi = {
     }>("mailbox.php", "POST", undefined, { action: "test_smtp", id: String(id) });
   },
   /** Supprime un message : déplacé vers Corbeille si possible, sinon expunge définitif. */
-  deleteMessage: (id: number, uid: number, opts?: { folder?: string; permanent?: boolean }) =>
+  deleteMessage: (id: number, uid: number, opts?: { folder?: string; folderKind?: MailboxFolderKind; permanent?: boolean }) =>
     request<{ success: boolean; action: 'moved_to_trash' | 'expunged'; trash?: string }>(
       'mailbox.php', 'POST', undefined, {
         action: 'delete_message',
         id: String(id),
         uid: String(uid),
         ...(opts?.folder ? { folder: opts.folder } : {}),
+        ...(opts?.folderKind ? { folder_kind: opts.folderKind } : {}),
         ...(opts?.permanent ? { permanent: 'true' } : {}),
       },
     ),
@@ -1091,14 +1102,15 @@ export const mailboxApi = {
     uid: number,
     idx: number,
     suggestedName?: string,
-    folder?: string,
+    opts?: { folder?: string; folderKind?: MailboxFolderKind },
   ): Promise<void> => {
     const url = new URL(`${BASE}/mailbox.php`, window.location.origin);
     url.searchParams.set('action', 'attachment');
     url.searchParams.set('id', String(accountId));
     url.searchParams.set('uid', String(uid));
     url.searchParams.set('idx', String(idx));
-    if (folder) url.searchParams.set('folder', folder);
+    if (opts?.folder) url.searchParams.set('folder', opts.folder);
+    if (opts?.folderKind) url.searchParams.set('folder_kind', opts.folderKind);
     const token = localStorage.getItem('bureau_token') ?? '';
     const res = await fetch(url.toString(), { headers: { Authorization: `Bearer ${token}` } });
     if (!res.ok) {

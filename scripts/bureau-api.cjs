@@ -151,6 +151,29 @@ app.use((_req, res, next) => {
   next();
 });
 
+function isFetchFailedMsg(msg) {
+  const m = String(msg || '');
+  return /fetch failed|ENOTFOUND|ECONNREFUSED|EAI_AGAIN|getaddrinfo|network/i.test(m);
+}
+
+/** Diagnostic connectivité Supabase (DNS + HTTPS) — sans exposer de secrets. */
+async function probeSupabaseReachability() {
+  const host = (() => {
+    try { return new URL(SUPABASE_URL).host; } catch { return ''; }
+  })();
+  if (!host) return { ok: false, host: null, error: 'SUPABASE_URL invalide' };
+  try {
+    const r = await fetch(`${SUPABASE_URL.replace(/\/$/, '')}/auth/v1/health`, {
+      method: 'GET',
+      headers: { apikey: SUPABASE_KEY },
+      signal: AbortSignal.timeout(12000),
+    });
+    return { ok: r.ok || r.status === 401 || r.status === 404, host, status: r.status };
+  } catch (e) {
+    return { ok: false, host, error: String(e?.message || e) };
+  }
+}
+
 // Diagnostic : ouvrir GET http://localhost:3100/api/bureau/health (via proxy Vite) ou http://localhost:8080/api/bureau/health
 app.get('/api/bureau/health', async (_req, res) => {
   try {
@@ -159,7 +182,18 @@ app.get('/api/bureau/health', async (_req, res) => {
     const issues = [];
     if (uErr) issues.push(`users: ${uErr.message}`);
     if (sErr) issues.push(`sessions: ${sErr.message}`);
-    if (issues.length) return res.status(503).json({ ok: false, issues });
+    if (issues.length) {
+      const fetchFail = issues.some((i) => isFetchFailedMsg(i));
+      let supabase_probe = null;
+      let hint = null;
+      if (fetchFail) {
+        supabase_probe = await probeSupabaseReachability();
+        hint = supabase_probe?.ok
+          ? 'Supabase répond mais la requête PostgREST échoue — vérifiez SUPABASE_SERVICE_ROLE_KEY sur Render.'
+          : `Projet Supabase injoignable (${supabase_probe?.host || '?'}). Ouvrez https://supabase.com/dashboard → Resume project (si en pause) ou créez un nouveau projet, puis mettez à jour SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY sur Render et dans .env.local.`;
+      }
+      return res.status(503).json({ ok: false, issues, supabase_probe, hint });
+    }
     const proxyUrl = (process.env.MAILBOX_LWS_PROXY_URL || '').trim();
     let proxyPing = null;
     if (proxyUrl) {
@@ -614,7 +648,16 @@ app.all('/api/bureau/auth.php', async (req, res) => {
 
       if (selErr) {
         console.error('auth login select:', selErr);
-        return res.status(500).json({ error: 'Erreur serveur (utilisateur)', detail: selErr.message });
+        const detail = selErr.message || String(selErr);
+        const payload = { error: 'Erreur serveur (utilisateur)', detail };
+        if (isFetchFailedMsg(detail)) {
+          const probe = await probeSupabaseReachability();
+          payload.hint = probe.ok
+            ? 'Base joignable mais requête users échouée — vérifiez la clé service_role sur Render.'
+            : `Base Supabase injoignable (${probe.host || 'URL invalide'}). Sur https://supabase.com/dashboard : Resume project ou nouveau projet, puis mettez à jour SUPABASE_URL et SUPABASE_SERVICE_ROLE_KEY sur Render.`;
+          payload.supabase_probe = probe;
+        }
+        return res.status(500).json(payload);
       }
 
       if (!user || !safeComparePassword(password, user.password))
@@ -3331,6 +3374,99 @@ function hasAttachmentInStructure(part) {
   return false;
 }
 
+const MAILBOX_FOLDER_KINDS = ['inbox', 'sent', 'drafts', 'trash'];
+const MAILBOX_FOLDER_LABELS = {
+  inbox: 'Réception',
+  sent: 'Envoyés',
+  drafts: 'Brouillons',
+  trash: 'Supprimés',
+};
+const MAILBOX_FOLDER_CANDIDATES = {
+  sent: ['Sent', 'INBOX.Sent', 'Sent Items', 'Sent Messages', 'Envoy\u00e9s', 'INBOX.Envoy\u00e9s', 'INBOX.Sent Items'],
+  drafts: ['Drafts', 'INBOX.Drafts', 'Draft', 'Brouillons', 'INBOX.Brouillons', 'INBOX.Draft'],
+  trash: ['Trash', 'INBOX.Trash', 'Deleted', 'Deleted Items', 'Corbeille', 'INBOX.Corbeille', 'INBOX.Deleted'],
+};
+
+/** Classe un dossier IMAP (special-use IMAP + noms LWS / Roundcube). */
+function classifyImapMailbox(box) {
+  const path = String(box?.path || '');
+  const name = String(box?.name || path.split(/[./\\]/).pop() || path);
+  const su = [];
+  if (Array.isArray(box?.specialUse)) su.push(...box.specialUse);
+  else if (box?.specialUse) su.push(box.specialUse);
+  if (su.includes('\\Inbox')) return 'inbox';
+  if (su.includes('\\Sent')) return 'sent';
+  if (su.includes('\\Drafts')) return 'drafts';
+  if (su.includes('\\Trash')) return 'trash';
+  if (path === 'INBOX' || /^inbox$/i.test(name)) return 'inbox';
+  const leaf = name.toLowerCase();
+  const full = path.toLowerCase();
+  if (/sent|envoy|outbox/i.test(leaf) || /(^|\.)sent|envoy/i.test(full)) return 'sent';
+  if (/draft|brouillon/i.test(leaf) || /draft|brouillon/i.test(full)) return 'drafts';
+  if (/trash|corbeille|deleted|bin/i.test(leaf) || /trash|corbeille|deleted/i.test(full)) return 'trash';
+  return null;
+}
+
+async function discoverMailboxFolders(account) {
+  return withImapClient(account, async (client) => {
+    const list = await client.list();
+    const paths = { inbox: 'INBOX', sent: null, drafts: null, trash: null };
+    for (const box of list) {
+      const kind = classifyImapMailbox(box);
+      if (kind && !paths[kind]) paths[kind] = box.path;
+    }
+    for (const kind of ['sent', 'drafts', 'trash']) {
+      if (paths[kind]) continue;
+      for (const name of MAILBOX_FOLDER_CANDIDATES[kind]) {
+        if (list.some((b) => b.path === name)) {
+          paths[kind] = name;
+          break;
+        }
+        try {
+          await client.status(name, { messages: true });
+          paths[kind] = name;
+          break;
+        } catch { /* dossier absent */ }
+      }
+    }
+    const folders = [];
+    for (const kind of MAILBOX_FOLDER_KINDS) {
+      const path = paths[kind];
+      const available = kind === 'inbox' || !!path;
+      const row = {
+        kind,
+        label: MAILBOX_FOLDER_LABELS[kind],
+        path: path || (kind === 'inbox' ? 'INBOX' : null),
+        available,
+        total: 0,
+        unseen: 0,
+      };
+      if (available && row.path) {
+        try {
+          const st = await client.status(row.path, { messages: true, unseen: true });
+          row.total = st.messages ?? 0;
+          row.unseen = kind === 'inbox' ? (st.unseen ?? 0) : 0;
+        } catch { /* ignore */ }
+      }
+      folders.push(row);
+    }
+    return { folders };
+  }, { timeoutMs: 30000 });
+}
+
+/** Résout un chemin IMAP (découverte à la volée si besoin). */
+async function resolveMailboxFolderPath(account, folderOrKind) {
+  const raw = String(folderOrKind || '').trim();
+  if (!raw) return 'INBOX';
+  if (MAILBOX_FOLDER_KINDS.includes(raw)) {
+    const { folders } = await discoverMailboxFolders(account);
+    const hit = folders.find((f) => f.kind === raw && f.available && f.path);
+    if (!hit?.path) throw new Error(`Dossier « ${MAILBOX_FOLDER_LABELS[raw] || raw} » introuvable sur ce compte LWS.`);
+    return hit.path;
+  }
+  return raw;
+}
+
 /** Ouvre une connexion IMAP, exécute fn(client), ferme proprement (logout best-effort). */
 async function withImapClient(account, fn, { timeoutMs = 25000 } = {}) {
   if (!ImapFlow) throw new Error('Module imapflow absent — npm install imapflow');
@@ -3497,7 +3633,15 @@ app.all('/api/bureau/mailbox.php', async (req, res) => {
       if (!simpleParser) return res.status(503).send('Module mailparser absent');
       const account = await loadMailboxAccount(accountId, true);
       if (!account) return res.status(404).send('Compte introuvable');
-      const folder = (req.query.folder && String(req.query.folder).trim()) || 'INBOX';
+      let folder = (req.query.folder && String(req.query.folder).trim()) || '';
+      const folderKind = (req.query.folder_kind && String(req.query.folder_kind).trim()) || '';
+      try {
+        folder = folder
+          ? await resolveMailboxFolderPath(account, folder)
+          : await resolveMailboxFolderPath(account, folderKind || 'inbox');
+      } catch (e) {
+        return res.status(404).send(String(e?.message || e));
+      }
       try {
         const att = await withImapClient(account, async (client) => {
           const lock = await client.getMailboxLock(folder);
@@ -3678,7 +3822,15 @@ app.all('/api/bureau/mailbox.php', async (req, res) => {
       if (!Number.isFinite(uid)) return res.status(400).json({ error: 'uid requis' });
       const account = await loadMailboxAccount(accountId, true);
       if (!account) return res.status(404).json({ error: 'Compte introuvable' });
-      const folder = (req.query.folder && String(req.query.folder).trim()) || 'INBOX';
+      let folder = (req.query.folder && String(req.query.folder).trim()) || '';
+      const folderKind = (req.query.folder_kind && String(req.query.folder_kind).trim()) || '';
+      try {
+        folder = folder
+          ? await resolveMailboxFolderPath(account, folder)
+          : await resolveMailboxFolderPath(account, folderKind || 'inbox');
+      } catch (e) {
+        return res.status(404).json({ error: String(e?.message || e) });
+      }
       try {
         const msg = await withImapClient(account, async (client) => {
           const lock = await client.getMailboxLock(folder);
@@ -3741,16 +3893,24 @@ app.all('/api/bureau/mailbox.php', async (req, res) => {
     if (action === 'delete_message' && (req.method === 'POST' || req.method === 'DELETE')) {
       const accountId = +id;
       const uid = parseInt(String(req.query.uid ?? ''), 10);
-      const folder = (req.query.folder && String(req.query.folder).trim()) || 'INBOX';
-      const permanent = String(req.query.permanent ?? '').toLowerCase() === 'true';
+      let folder = (req.query.folder && String(req.query.folder).trim()) || '';
+      const folderKind = (req.query.folder_kind && String(req.query.folder_kind).trim()) || '';
+      let permanent = String(req.query.permanent ?? '').toLowerCase() === 'true';
       if (!Number.isFinite(uid)) return res.status(400).json({ error: 'uid requis' });
       const account = await loadMailboxAccount(accountId, true);
       if (!account) return res.status(404).json({ error: 'Compte introuvable' });
       try {
+        folder = folder
+          ? await resolveMailboxFolderPath(account, folder)
+          : await resolveMailboxFolderPath(account, folderKind || 'inbox');
+        if (!permanent && folderKind === 'trash') permanent = true;
+      } catch (e) {
+        return res.status(404).json({ error: String(e?.message || e) });
+      }
+      try {
         const result = await withImapClient(account, async (client) => {
           const lock = await client.getMailboxLock(folder);
           try {
-            // Recherche du dossier Corbeille (Trash) parmi les boîtes du compte
             let trashPath = null;
             if (!permanent) {
               try {

@@ -9,9 +9,21 @@ import {
   type MailboxMessageDetail,
   type MailboxMessageSummary,
 } from "../api";
+import {
+  emptyFolderNav,
+  folderEmptyHint,
+  MAILBOX_FOLDER_ICONS,
+  MAILBOX_FOLDER_ORDER,
+  type MailboxFolderInfo,
+  type MailboxFolderKind,
+} from "../mailboxFolders";
 
-const inp = "w-full rounded-xl border border-white/10 bg-white/[0.04] px-4 py-3 text-sm text-white placeholder:text-white/45 focus:border-coral/50 focus:outline-none transition";
-const lbl = "block text-[11px] font-bold uppercase tracking-wider text-white/40 mb-1.5";
+const inp =
+  "w-full rounded-xl border border-gray-300 bg-white px-4 py-3 text-sm text-gray-900 placeholder:text-gray-400 focus:border-coral focus:ring-1 focus:ring-coral/25 focus:outline-none transition";
+const lbl = "block text-[11px] font-bold uppercase tracking-wider text-gray-600 mb-1.5";
+const card = "rounded-2xl border border-gray-200 bg-white shadow-sm overflow-hidden";
+const btnGhost = "rounded-xl border border-gray-300 bg-white px-4 py-2.5 text-sm font-medium text-gray-700 hover:bg-gray-50 transition";
+const btnPrimary = "rounded-xl bg-coral px-5 py-2.5 text-sm font-bold text-white hover:brightness-110 transition active:scale-95";
 
 const EMPTY_FORM: MailboxAccountInput = {
   label: "",
@@ -102,6 +114,19 @@ export function MailboxPage() {
   const [period, setPeriod] = useState<"all" | "today" | "7d" | "30d">("all");
   const [deletingUid, setDeletingUid] = useState<number | null>(null);
 
+  const [activeFolderKind, setActiveFolderKind] = useState<MailboxFolderKind>("inbox");
+  const [folderNav, setFolderNav] = useState<MailboxFolderInfo[]>(emptyFolderNav);
+  const [loadingFolders, setLoadingFolders] = useState(false);
+  const [foldersError, setFoldersError] = useState<string | null>(null);
+
+  const activeFolder = useMemo(
+    () => folderNav.find((f) => f.kind === activeFolderKind) ?? folderNav[0],
+    [folderNav, activeFolderKind],
+  );
+  const activeFolderPath = activeFolder?.path ?? "INBOX";
+  const isTrashFolder = activeFolderKind === "trash";
+  const isInboxFolder = activeFolderKind === "inbox";
+
   function loadAccounts() {
     setLoadingAccounts(true);
     mailboxApi.accounts()
@@ -113,34 +138,94 @@ export function MailboxPage() {
       .finally(() => setLoadingAccounts(false));
   }
 
-  function loadInbox(accountId: number) {
+  function loadFolders(accountId: number, opts?: { keepKind?: boolean }): Promise<MailboxFolderInfo[]> {
+    setLoadingFolders(true);
+    setFoldersError(null);
+    return mailboxApi.folders(accountId)
+      .then((r) => {
+        setFolderNav(r.folders);
+        if (!opts?.keepKind) {
+          setActiveFolderKind("inbox");
+        } else {
+          const cur = r.folders.find((f) => f.kind === activeFolderKind);
+          if (!cur?.available) setActiveFolderKind("inbox");
+        }
+        return r.folders;
+      })
+      .catch((e: unknown) => {
+        setFoldersError(e instanceof Error ? e.message : "Impossible de lister les dossiers");
+        setFolderNav(emptyFolderNav());
+        return emptyFolderNav();
+      })
+      .finally(() => setLoadingFolders(false));
+  }
+
+  function loadInbox(
+    accountId: number,
+    kind: MailboxFolderKind = activeFolderKind,
+    foldersOverride?: MailboxFolderInfo[],
+  ) {
+    const nav = foldersOverride ?? folderNav;
+    const folderMeta = nav.find((f) => f.kind === kind);
+    if (folderMeta && !folderMeta.available) {
+      setInboxError(`Le dossier « ${folderMeta.label} » n’existe pas sur ce compte LWS.`);
+      setInbox(null);
+      return;
+    }
     setLoadingInbox(true);
     setInboxError(null);
     setInbox(null);
     setSelectedUid(null);
     setOpenMessage(null);
-    mailboxApi.inbox(accountId, { limit: 100 })
+    mailboxApi.inbox(accountId, {
+      limit: 100,
+      ...(folderMeta?.path ? { folder: folderMeta.path } : { folderKind: kind }),
+    })
       .then((data) => setInbox(data))
       .catch((e: unknown) => setInboxError(e instanceof Error ? e.message : "Erreur boîte mail"))
       .finally(() => setLoadingInbox(false));
   }
 
-  function loadMessage(accountId: number, uid: number) {
+  function loadMessage(accountId: number, uid: number, kind: MailboxFolderKind = activeFolderKind) {
+    const folderMeta = folderNav.find((f) => f.kind === kind);
     setLoadingMessage(true);
     setMessageError(null);
     setOpenMessage(null);
-    mailboxApi.message(accountId, uid)
+    mailboxApi.message(accountId, uid, {
+      ...(folderMeta?.path ? { folder: folderMeta.path } : { folderKind: kind }),
+    })
       .then((data) => setOpenMessage(data))
       .catch((e: unknown) => setMessageError(e instanceof Error ? e.message : "Lecture impossible"))
       .finally(() => setLoadingMessage(false));
   }
 
+  function selectFolder(kind: MailboxFolderKind) {
+    const meta = folderNav.find((f) => f.kind === kind);
+    if (!meta?.available) return;
+    setActiveFolderKind(kind);
+    setOnlyUnread(false);
+    if (activeId != null) loadInbox(activeId, kind);
+  }
+
+  function refreshMailbox() {
+    if (activeId == null) return;
+    void loadFolders(activeId, { keepKind: true }).then((folders) => {
+      loadInbox(activeId, activeFolderKind, folders);
+    });
+  }
+
   useEffect(() => { loadAccounts(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
-  useEffect(() => { if (activeId != null) { loadInbox(activeId); setFullScreen(false); } }, [activeId]);
   useEffect(() => {
-    if (activeId != null && selectedUid != null) loadMessage(activeId, selectedUid);
+    if (activeId == null) return;
+    setFullScreen(false);
+    void loadFolders(activeId).then((folders) => loadInbox(activeId, "inbox", folders));
+    /* eslint-disable-next-line react-hooks/exhaustive-deps */
+  }, [activeId]);
+  useEffect(() => {
+    if (activeId != null && selectedUid != null) loadMessage(activeId, selectedUid, activeFolderKind);
     if (selectedUid == null) setFullScreen(false);
-  }, [activeId, selectedUid]);
+    /* eslint-disable-next-line react-hooks/exhaustive-deps */
+  }, [activeId, selectedUid, activeFolderKind, activeFolderPath]);
 
   const filteredMessages = useMemo<MailboxMessageSummary[]>(() => {
     if (!inbox) return [];
@@ -154,10 +239,21 @@ export function MailboxPage() {
         const t = new Date(m.date).getTime();
         if (!Number.isFinite(t) || now - t > periodMs) return false;
       }
-      if (q && ![m.subject, m.from_name, m.from_address, m.to].some((v) => String(v ?? "").toLowerCase().includes(q))) return false;
+      const haystack = activeFolderKind === "sent" || activeFolderKind === "drafts"
+        ? [m.subject, m.to, m.from_name, m.from_address]
+        : [m.subject, m.from_name, m.from_address, m.to];
+      if (q && !haystack.some((v) => String(v ?? "").toLowerCase().includes(q))) return false;
       return true;
     });
-  }, [inbox, search, onlyUnread, onlyAttachments, period]);
+  }, [inbox, search, onlyUnread, onlyAttachments, period, activeFolderKind]);
+
+  function listRowPrimary(m: MailboxMessageSummary): string {
+    if (activeFolderKind === "sent" || activeFolderKind === "drafts") {
+      const to = (m.to || "").trim();
+      return to || m.from_name || m.from_address || "?";
+    }
+    return m.from_name || m.from_address || "?";
+  }
 
   function openCreate() {
     setForm(EMPTY_FORM);
@@ -255,10 +351,17 @@ export function MailboxPage() {
 
   async function deleteMessageByUid(uid: number, opts?: { skipConfirm?: boolean }) {
     if (activeId == null) return;
-    if (!opts?.skipConfirm && !confirm("Supprimer ce message ?\nIl sera placé dans la Corbeille du serveur LWS (récupérable depuis Roundcube).")) return;
+    const confirmMsg = isTrashFolder
+      ? "Supprimer définitivement ce message ?\nCette action est irréversible."
+      : "Supprimer ce message ?\nIl sera placé dans la Corbeille du serveur LWS (récupérable depuis Roundcube).";
+    if (!opts?.skipConfirm && !confirm(confirmMsg)) return;
     setDeletingUid(uid);
     try {
-      await mailboxApi.deleteMessage(activeId, uid);
+      await mailboxApi.deleteMessage(activeId, uid, {
+        folder: activeFolderPath,
+        folderKind: activeFolderKind,
+        permanent: isTrashFolder,
+      });
       // Mise à jour optimiste de la liste locale
       setInbox((prev) => prev ? { ...prev, total: Math.max(0, prev.total - 1), messages: prev.messages.filter((m) => m.uid !== uid) } : prev);
       if (selectedUid === uid) {
@@ -282,7 +385,10 @@ export function MailboxPage() {
     if (!att) return;
     setDownloadingAttachIdx(idx);
     try {
-      await mailboxApi.openAttachment(activeId, openMessage.uid, idx, att.filename);
+      await mailboxApi.openAttachment(activeId, openMessage.uid, idx, att.filename, {
+        folder: activeFolderPath,
+        folderKind: activeFolderKind,
+      });
     } catch (e: unknown) {
       alert(`Téléchargement impossible : ${e instanceof Error ? e.message : "erreur"}`);
     } finally {
@@ -424,8 +530,8 @@ export function MailboxPage() {
 
   if (!isSuperAdmin) {
     return (
-      <div className="rounded-2xl border border-coral/20 bg-coral/5 p-6">
-        <p className="text-sm text-coral">Accès réservé au super administrateur.</p>
+      <div className="rounded-2xl border border-coral/30 bg-red-50 p-6">
+        <p className="text-sm text-coral font-medium">Accès réservé au super administrateur.</p>
       </div>
     );
   }
@@ -433,36 +539,34 @@ export function MailboxPage() {
   const activeAccount = accounts.find((a) => a.id === activeId);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 rounded-2xl bg-white text-gray-900 p-4 md:p-6 border border-gray-200">
       <div className="flex items-center justify-between gap-4 flex-wrap">
         <div>
-          <h1 className="font-display text-2xl font-bold text-white">Boîte mail LWS</h1>
-          <p className="text-sm text-white/40 mt-0.5">
+          <h1 className="font-display text-2xl font-bold text-gray-900">Boîte mail LWS</h1>
+          <p className="text-sm text-gray-600 mt-0.5">
             Consultez et envoyez les emails depuis tous les comptes professionnels créés sur LWS. Mots de passe chiffrés AES-256-GCM.
           </p>
         </div>
         <div className="flex items-center gap-2">
           {accounts.length > 0 && (
-            <button onClick={openComposeNew}
-              className="rounded-xl bg-violet px-5 py-2.5 text-sm font-bold text-ink hover:brightness-110 transition active:scale-95">
+            <button onClick={openComposeNew} className={btnGhost}>
               ✏️ Composer
             </button>
           )}
-          <button onClick={openCreate}
-            className="rounded-xl bg-coral px-5 py-2.5 text-sm font-bold text-white hover:brightness-110 transition active:scale-95">
+          <button onClick={openCreate} className={btnPrimary}>
             + Compte mail
           </button>
         </div>
       </div>
 
       {loadingAccounts ? (
-        <div className="py-16 text-center text-white/48 text-sm">Chargement…</div>
+        <div className="py-16 text-center text-gray-500 text-sm">Chargement…</div>
       ) : accounts.length === 0 ? (
-        <div className="rounded-2xl border border-white/[0.08] bg-white/[0.02] p-8 text-center">
-          <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-white/[0.04] text-2xl">📭</div>
-          <p className="text-sm text-white/55">Aucun compte mail configuré.</p>
-          <p className="text-xs text-white/40 mt-2 max-w-md mx-auto">
-            Cliquez « + Compte mail » et renseignez l'email LWS + mot de passe IMAP. Hôte par défaut : <code className="text-white/65">mail.&lt;votre-domaine&gt;</code>.
+        <div className={`${card} p-8 text-center`}>
+          <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-gray-100 text-2xl">📭</div>
+          <p className="text-sm text-gray-700">Aucun compte mail configuré.</p>
+          <p className="text-xs text-gray-500 mt-2 max-w-md mx-auto">
+            Cliquez « + Compte mail » et renseignez l'email LWS + mot de passe IMAP. Hôte par défaut : <code className="text-gray-800">mail.&lt;votre-domaine&gt;</code>.
           </p>
         </div>
       ) : (
@@ -474,23 +578,23 @@ export function MailboxPage() {
                 key={a.id}
                 className={`flex items-center gap-1 rounded-full border transition ${
                   a.id === activeId
-                    ? "border-coral/35 bg-coral/15"
-                    : "border-white/10 bg-white/[0.03] hover:border-white/25"
+                    ? "border-coral/40 bg-red-50"
+                    : "border-gray-300 bg-white hover:border-gray-400"
                 }`}
               >
                 <button
                   onClick={() => setActiveId(a.id)}
                   className={`flex items-center gap-2 px-4 py-2 text-xs font-bold transition ${
-                    a.id === activeId ? "text-coral" : "text-white/65 hover:text-white"
+                    a.id === activeId ? "text-coral" : "text-gray-600 hover:text-gray-900"
                   }`}
                 >
                   <span>{a.label}</span>
-                  <span className="text-[10px] font-normal opacity-65">{a.email}</span>
+                  <span className="text-[10px] font-normal opacity-70">{a.email}</span>
                 </button>
                 <button
                   type="button"
                   onClick={(e) => { e.stopPropagation(); openEdit(a); }}
-                  className="px-2 py-2 text-white/55 hover:text-white transition"
+                  className="px-2 py-2 text-gray-500 hover:text-gray-900 transition"
                   title="Modifier le compte"
                   aria-label={`Modifier ${a.label}`}
                 >⚙</button>
@@ -505,24 +609,79 @@ export function MailboxPage() {
             ))}
           </div>
 
+          {/* Dossiers IMAP */}
+          <nav
+            className="flex flex-wrap gap-1 rounded-xl border border-gray-200 bg-gray-50 p-1"
+            role="tablist"
+            aria-label="Dossiers mail"
+          >
+            {MAILBOX_FOLDER_ORDER.map((kind) => {
+              const meta = folderNav.find((f) => f.kind === kind) ?? emptyFolderNav().find((f) => f.kind === kind)!;
+              const selected = activeFolderKind === kind;
+              const badge = kind === "inbox" && meta.unseen > 0 ? meta.unseen : meta.total > 0 ? meta.total : null;
+              return (
+                <button
+                  key={kind}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  disabled={!meta.available || loadingFolders}
+                  onClick={() => selectFolder(kind)}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-bold transition ${
+                    selected
+                      ? "bg-white text-gray-900 shadow-sm border border-gray-200"
+                      : meta.available
+                        ? "text-gray-600 hover:text-gray-900 hover:bg-white/80"
+                        : "text-gray-400 cursor-not-allowed opacity-60"
+                  }`}
+                  title={meta.available ? meta.label : `${meta.label} — non disponible sur LWS`}
+                >
+                  <span aria-hidden>{MAILBOX_FOLDER_ICONS[kind]}</span>
+                  <span>{meta.label}</span>
+                  {badge != null && meta.available && (
+                    <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                      kind === "inbox" && meta.unseen > 0 ? "bg-coral text-white" : "bg-gray-200 text-gray-700"
+                    }`}>
+                      {kind === "inbox" && meta.unseen > 0 ? meta.unseen : badge}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={refreshMailbox}
+              disabled={loadingFolders || loadingInbox}
+              className="ml-auto rounded-lg px-2.5 py-2 text-xs text-gray-500 hover:text-gray-900 hover:bg-white transition disabled:opacity-50"
+              title="Actualiser dossiers et messages"
+            >
+              {loadingFolders || loadingInbox ? "…" : "↻"}
+            </button>
+          </nav>
+          {foldersError && (
+            <p className="text-xs text-coral font-medium">{foldersError}</p>
+          )}
+
           {/* Filtres rapides */}
           {!fullScreen && (
             <div className="flex flex-wrap items-center gap-2">
+              {isInboxFolder && (
               <button
                 onClick={() => setOnlyUnread((v) => !v)}
                 className={`rounded-full border px-3 py-1.5 text-[11px] font-bold transition ${
-                  onlyUnread ? "border-coral/40 bg-coral/15 text-coral" : "border-white/12 bg-white/[0.03] text-white/65 hover:text-white"
+                  onlyUnread ? "border-coral/40 bg-red-50 text-coral" : "border-gray-300 bg-white text-gray-600 hover:text-gray-900"
                 }`}
                 title="Non lus uniquement"
               >● Non lus{inbox?.unseen ? ` (${inbox.unseen})` : ""}</button>
+              )}
               <button
                 onClick={() => setOnlyAttachments((v) => !v)}
                 className={`rounded-full border px-3 py-1.5 text-[11px] font-bold transition ${
-                  onlyAttachments ? "border-violet/40 bg-violet/15 text-violet" : "border-white/12 bg-white/[0.03] text-white/65 hover:text-white"
+                  onlyAttachments ? "border-violet/40 bg-violet-50 text-violet-700" : "border-gray-300 bg-white text-gray-600 hover:text-gray-900"
                 }`}
                 title="Messages avec pièces jointes"
               >📎 Pièces jointes</button>
-              <div className="flex rounded-full border border-white/12 bg-white/[0.03] overflow-hidden">
+              <div className="flex rounded-full border border-gray-300 bg-white overflow-hidden">
                 {([
                   { v: "all", l: "Tout" },
                   { v: "today", l: "Aujourd'hui" },
@@ -530,7 +689,7 @@ export function MailboxPage() {
                   { v: "30d", l: "30 jours" },
                 ] as const).map((p) => (
                   <button key={p.v} onClick={() => setPeriod(p.v)}
-                    className={`px-3 py-1.5 text-[11px] font-bold transition ${period === p.v ? "bg-white/12 text-white" : "text-white/55 hover:text-white"}`}>
+                    className={`px-3 py-1.5 text-[11px] font-bold transition ${period === p.v ? "bg-gray-200 text-gray-900" : "text-gray-600 hover:text-gray-900"}`}>
                     {p.l}
                   </button>
                 ))}
@@ -538,7 +697,7 @@ export function MailboxPage() {
               {(onlyUnread || onlyAttachments || period !== "all" || search) && (
                 <button
                   onClick={() => { setOnlyUnread(false); setOnlyAttachments(false); setPeriod("all"); setSearch(""); }}
-                  className="rounded-full border border-white/10 px-3 py-1.5 text-[11px] text-white/55 hover:text-white"
+                  className="rounded-full border border-gray-300 px-3 py-1.5 text-[11px] text-gray-600 hover:text-gray-900 bg-white"
                 >✕ Effacer filtres</button>
               )}
             </div>
@@ -546,51 +705,55 @@ export function MailboxPage() {
 
           {/* Boîte */}
           <div className={`grid gap-4 ${fullScreen ? "" : "lg:grid-cols-[minmax(240px,300px)_1fr]"}`}>
-            <div className={`rounded-2xl border border-white/[0.08] bg-white/[0.02] overflow-hidden flex flex-col max-h-[85vh] ${fullScreen ? "hidden" : ""}`}>
-              <div className="border-b border-white/[0.06] p-3 flex items-center gap-2">
+            <div className={`${card} flex flex-col max-h-[85vh] ${fullScreen ? "hidden" : ""}`}>
+              <div className="border-b border-gray-200 p-3 flex items-center gap-2 bg-gray-50">
                 <input
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Filtrer (sujet, expéditeur…)"
-                  className="flex-1 rounded-lg border border-white/10 bg-white/[0.04] px-3 py-2 text-xs text-white placeholder:text-white/40 focus:border-coral/40 focus:outline-none"
+                  placeholder={activeFolderKind === "sent" || activeFolderKind === "drafts"
+                    ? "Filtrer (sujet, destinataire…)"
+                    : "Filtrer (sujet, expéditeur…)"}
+                  className="flex-1 rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs text-gray-900 placeholder:text-gray-400 focus:border-coral focus:outline-none"
                 />
                 <button
-                  onClick={() => activeId != null && loadInbox(activeId)}
-                  className="rounded-lg border border-white/10 px-3 py-2 text-xs text-white/65 hover:bg-white/[0.08] hover:text-white transition"
+                  onClick={refreshMailbox}
+                  className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-xs text-gray-600 hover:bg-gray-100 hover:text-gray-900 transition"
                   title="Actualiser"
                 >↻</button>
               </div>
 
-              <div className="flex-1 overflow-y-auto styled-scrollbar">
+              <div className="flex-1 overflow-y-auto styled-scrollbar bg-white">
                 {loadingInbox ? (
-                  <div className="py-16 text-center text-white/48 text-xs">Connexion IMAP…</div>
+                  <div className="py-16 text-center text-gray-500 text-xs">Connexion IMAP…</div>
                 ) : inboxError ? (
-                  <div className="p-4 text-xs text-coral">{inboxError}</div>
+                  <div className="p-4 text-xs text-coral font-medium">{inboxError}</div>
                 ) : filteredMessages.length === 0 ? (
-                  <div className="py-16 text-center text-white/48 text-xs">
-                    {inbox && inbox.messages.length === 0 ? "Boîte vide." : "Aucun résultat."}
+                  <div className="py-16 text-center text-gray-500 text-xs px-4">
+                    {inbox && inbox.messages.length === 0
+                      ? folderEmptyHint(activeFolderKind)
+                      : "Aucun résultat pour ce filtre."}
                   </div>
                 ) : (
-                  <ul className="divide-y divide-white/[0.04]">
+                  <ul className="divide-y divide-gray-100">
                     {filteredMessages.map((m) => (
                       <li key={m.uid} className="group relative">
                         <button
                           onClick={() => setSelectedUid(m.uid)}
-                          className={`w-full text-left px-3 py-2 pr-9 transition hover:bg-white/[0.03] ${
-                            m.uid === selectedUid ? "bg-coral/[0.07]" : ""
+                          className={`w-full text-left px-3 py-2 pr-9 transition hover:bg-gray-50 ${
+                            m.uid === selectedUid ? "bg-red-50" : ""
                           }`}
                         >
                           <div className="flex items-start gap-2">
-                            <span className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${m.seen ? "bg-white/20" : "bg-coral"}`} aria-hidden />
+                            <span className={`mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full ${m.seen ? "bg-gray-300" : "bg-coral"}`} aria-hidden />
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center justify-between gap-2">
-                                <p className={`truncate text-xs ${m.seen ? "text-white/75" : "text-white font-semibold"}`}>
-                                  {m.from_name || m.from_address || "?"}
+                                <p className={`truncate text-xs ${m.seen ? "text-gray-600" : "text-gray-900 font-semibold"}`}>
+                                  {listRowPrimary(m)}
                                 </p>
-                                <span className="text-[10px] text-white/40 whitespace-nowrap">{fmtDate(m.date)}</span>
+                                <span className="text-[10px] text-gray-500 whitespace-nowrap">{fmtDate(m.date)}</span>
                               </div>
-                              <p className={`mt-0.5 truncate text-[11px] ${m.seen ? "text-white/55" : "text-white/85 font-medium"} flex items-center gap-1`}>
-                                {m.has_attachments && <span className="text-violet/85 shrink-0" title="Pièce jointe">📎</span>}
+                              <p className={`mt-0.5 truncate text-[11px] ${m.seen ? "text-gray-500" : "text-gray-800 font-medium"} flex items-center gap-1`}>
+                                {m.has_attachments && <span className="text-violet-600 shrink-0" title="Pièce jointe">📎</span>}
                                 <span className="truncate">{m.subject}</span>
                               </p>
                             </div>
@@ -601,8 +764,8 @@ export function MailboxPage() {
                           onClick={(e) => { e.stopPropagation(); deleteMessageByUid(m.uid); }}
                           disabled={deletingUid === m.uid}
                           className="absolute top-1/2 right-2 -translate-y-1/2 rounded-md p-1 text-coral/0 group-hover:text-coral/80 hover:bg-coral/15 hover:text-coral transition disabled:opacity-50"
-                          title="Supprimer ce message"
-                          aria-label="Supprimer ce message"
+                          title={isTrashFolder ? "Supprimer définitivement" : "Supprimer ce message"}
+                          aria-label={isTrashFolder ? "Supprimer définitivement" : "Supprimer ce message"}
                         >
                           {deletingUid === m.uid ? "…" : "🗑"}
                         </button>
@@ -613,79 +776,82 @@ export function MailboxPage() {
               </div>
 
               {inbox && (
-                <div className="border-t border-white/[0.06] px-4 py-2 text-[10px] text-white/45 flex items-center justify-between">
-                  <span>{inbox.folder} · {inbox.total} message(s) · {inbox.unseen} non lu(s)</span>
+                <div className="border-t border-gray-200 px-4 py-2 text-[10px] text-gray-500 flex items-center justify-between bg-gray-50">
+                  <span>
+                    {activeFolder?.label ?? "Dossier"} · {inbox.total} message(s)
+                    {isInboxFolder && inbox.unseen > 0 ? ` · ${inbox.unseen} non lu(s)` : ""}
+                  </span>
                   <span>{filteredMessages.length} affiché(s)</span>
                 </div>
               )}
             </div>
 
-            <div className={`rounded-2xl border border-white/[0.08] bg-white/[0.02] overflow-hidden flex flex-col min-h-[600px] ${fullScreen ? "max-h-[92vh]" : "max-h-[85vh]"}`}>
+            <div className={`${card} flex flex-col min-h-[600px] bg-white ${fullScreen ? "max-h-[92vh]" : "max-h-[85vh]"}`}>
               {selectedUid == null ? (
                 <div className="flex-1 flex flex-col items-center justify-center p-10 text-center">
-                  <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-white/[0.04] text-2xl">✉️</div>
-                  <p className="text-sm text-white/55">Sélectionnez un message à gauche pour le lire,</p>
-                  <p className="text-sm text-white/55">ou cliquez « Composer » pour écrire un nouveau message.</p>
+                  <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-gray-100 text-2xl">✉️</div>
+                  <p className="text-sm text-gray-600">Sélectionnez un message à gauche pour le lire,</p>
+                  <p className="text-sm text-gray-600">ou cliquez « Composer » pour écrire un nouveau message.</p>
                 </div>
               ) : loadingMessage ? (
-                <div className="flex-1 flex items-center justify-center text-xs text-white/45">Chargement…</div>
+                <div className="flex-1 flex items-center justify-center text-xs text-gray-500">Chargement…</div>
               ) : messageError ? (
                 <div className="flex-1 p-6 text-sm text-coral">{messageError}</div>
               ) : openMessage ? (
                 <>
-                  <div className="border-b border-white/[0.06] p-5">
+                  <div className="border-b border-gray-200 p-5 bg-gray-50">
                     <div className="flex items-start justify-between gap-3 mb-4">
-                      <h2 className="font-display text-lg font-bold text-white leading-tight">{openMessage.subject}</h2>
-                      <div className="flex items-center gap-1 shrink-0">
+                      <h2 className="font-display text-lg font-bold text-gray-900 leading-tight">{openMessage.subject}</h2>
+                      <div className="flex items-center gap-1 shrink-0 flex-wrap justify-end">
                         <button
                           onClick={() => openReply(openMessage, "reply")}
-                          className="rounded-lg border border-coral/30 bg-coral/10 px-3 py-1.5 text-xs font-bold text-coral hover:bg-coral/20 transition"
+                          className="rounded-lg border border-coral/40 bg-red-50 px-3 py-1.5 text-xs font-bold text-coral hover:bg-red-100 transition"
                           title="Répondre"
                         >↩ Répondre</button>
                         <button
                           onClick={() => openReply(openMessage, "reply_all")}
-                          className="rounded-lg border border-white/15 bg-white/[0.03] px-3 py-1.5 text-xs font-bold text-white/75 hover:bg-white/[0.07] transition"
+                          className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-bold text-gray-700 hover:bg-gray-100 transition"
                           title="Répondre à tous"
                         >↩↩ Tous</button>
                         <button
                           onClick={() => openReply(openMessage, "forward")}
-                          className="rounded-lg border border-white/15 bg-white/[0.03] px-3 py-1.5 text-xs font-bold text-white/75 hover:bg-white/[0.07] transition"
+                          className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-bold text-gray-700 hover:bg-gray-100 transition"
                           title="Transférer"
                         >→ Tr</button>
                         <button
                           onClick={() => setFullScreen((v) => !v)}
-                          className="rounded-lg border border-white/15 bg-white/[0.03] px-3 py-1.5 text-xs font-bold text-white/75 hover:bg-white/[0.07] transition"
+                          className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-bold text-gray-700 hover:bg-gray-100 transition"
                           title={fullScreen ? "Réafficher la liste" : "Mode plein écran (lecture confortable)"}
                         >{fullScreen ? "⤡ Réduire" : "⤢ Plein écran"}</button>
                         <button
                           onClick={() => deleteCurrentMessage()}
                           disabled={deletingUid === openMessage.uid}
-                          className="rounded-lg border border-coral/30 bg-coral/10 px-3 py-1.5 text-xs font-bold text-coral hover:bg-coral/20 transition disabled:opacity-50"
-                          title="Supprimer ce message (placé en Corbeille si possible)"
-                        >{deletingUid === openMessage.uid ? "…" : "🗑 Supprimer"}</button>
+                          className="rounded-lg border border-coral/40 bg-red-50 px-3 py-1.5 text-xs font-bold text-coral hover:bg-red-100 transition disabled:opacity-50"
+                          title={isTrashFolder ? "Supprimer définitivement" : "Placer en corbeille"}
+                        >{deletingUid === openMessage.uid ? "…" : isTrashFolder ? "🗑 Effacer" : "🗑 Supprimer"}</button>
                       </div>
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-[80px_1fr] gap-y-1.5 gap-x-3 text-xs">
-                      <span className="text-white/40 uppercase tracking-wider">De</span>
-                      <span className="text-white/85">
+                      <span className="text-gray-500 uppercase tracking-wider font-semibold">De</span>
+                      <span className="text-gray-900">
                         <span className="font-semibold">{openMessage.from_name || openMessage.from_address}</span>
-                        {openMessage.from_address && openMessage.from_name ? <span className="text-white/45"> &lt;{openMessage.from_address}&gt;</span> : null}
+                        {openMessage.from_address && openMessage.from_name ? <span className="text-gray-500"> &lt;{openMessage.from_address}&gt;</span> : null}
                       </span>
-                      <span className="text-white/40 uppercase tracking-wider">À</span>
-                      <span className="text-white/65">{openMessage.to || "—"}</span>
+                      <span className="text-gray-500 uppercase tracking-wider font-semibold">À</span>
+                      <span className="text-gray-700">{openMessage.to || "—"}</span>
                       {openMessage.cc ? (<>
-                        <span className="text-white/40 uppercase tracking-wider">Cc</span>
-                        <span className="text-white/65">{openMessage.cc}</span>
+                        <span className="text-gray-500 uppercase tracking-wider font-semibold">Cc</span>
+                        <span className="text-gray-700">{openMessage.cc}</span>
                       </>) : null}
-                      <span className="text-white/40 uppercase tracking-wider">Date</span>
-                      <span className="text-white/65">{fmtDate(openMessage.date)}</span>
+                      <span className="text-gray-500 uppercase tracking-wider font-semibold">Date</span>
+                      <span className="text-gray-700">{fmtDate(openMessage.date)}</span>
                     </div>
                   </div>
 
                   <div className="flex-1 overflow-y-auto styled-scrollbar">
                     {openMessage.attachments && openMessage.attachments.length > 0 && (
-                      <div className="border-b border-white/[0.06] px-5 py-3 bg-white/[0.02]">
-                        <p className="text-[10px] font-bold uppercase tracking-widest text-white/45 mb-2">
+                      <div className="border-b border-gray-200 px-5 py-3 bg-gray-50">
+                        <p className="text-[10px] font-bold uppercase tracking-widest text-gray-500 mb-2">
                           {openMessage.attachments.length} pièce{openMessage.attachments.length > 1 ? "s" : ""} jointe{openMessage.attachments.length > 1 ? "s" : ""}
                         </p>
                         <div className="flex flex-wrap gap-2">
@@ -696,17 +862,17 @@ export function MailboxPage() {
                                 key={`${att.filename}-${i}`}
                                 onClick={() => downloadAttachment(i)}
                                 disabled={isLoading}
-                                className="group flex items-center gap-2 rounded-lg border border-violet/25 bg-violet/[0.08] px-3 py-1.5 text-xs text-white/85 hover:bg-violet/[0.18] hover:border-violet/40 transition disabled:opacity-50"
+                                className="group flex items-center gap-2 rounded-lg border border-violet/30 bg-violet-50 px-3 py-1.5 text-xs text-gray-900 hover:bg-violet-100 hover:border-violet/50 transition disabled:opacity-50"
                                 title={`Télécharger ${att.filename} (${att.contentType})`}
                               >
                                 {isLoading ? (
-                                  <span className="inline-block h-3 w-3 animate-spin rounded-full border border-violet/40 border-t-violet" />
+                                  <span className="inline-block h-3 w-3 animate-spin rounded-full border border-violet/40 border-t-violet-600" />
                                 ) : (
                                   <span>📎</span>
                                 )}
                                 <span className="truncate max-w-[180px]" title={att.filename}>{att.filename}</span>
-                                <span className="text-white/45 whitespace-nowrap">{fmtSize(att.size)}</span>
-                                <span className="text-violet/85 group-hover:text-violet ml-1">↓</span>
+                                <span className="text-gray-500 whitespace-nowrap">{fmtSize(att.size)}</span>
+                                <span className="text-violet-700 group-hover:text-violet-900 ml-1">↓</span>
                               </button>
                             );
                           })}
@@ -717,22 +883,20 @@ export function MailboxPage() {
                       <iframe
                         title={openMessage.subject}
                         srcDoc={`<!doctype html><html><head><meta charset="utf-8"><base target="_blank"><style>
-                          html,body{background:#263a34!important;color:#f1f5f9;margin:0;padding:16px;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;}
-                          body *{max-width:100%!important;}
+                          html,body{background:#ffffff!important;color:#111827;margin:0;padding:16px;font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;}
+                          body *{max-width:100%!important;color:inherit;}
                           img{height:auto;background:transparent;}
-                          a{color:#a7d4c5;}
-                          table{max-width:100%!important;background:transparent!important;}
-                          /* Adoucit le contraste pour les emails qui forcent un fond clair (newsletters) */
-                          [bgcolor="#ffffff"],[bgcolor="#FFFFFF"],[style*="background:#fff"],[style*="background-color:#fff"]{background:transparent!important;color:#f1f5f9!important;}
+                          a{color:#c45c4a;}
+                          table{max-width:100%!important;}
                         </style></head><body>${openMessage.html}</body></html>`}
                         sandbox="allow-same-origin allow-popups"
-                        className="w-full h-full min-h-[60vh]"
-                        style={{ background: "#263a34" }}
+                        className="w-full h-full min-h-[60vh] bg-white"
+                        style={{ background: "#ffffff" }}
                       />
                     ) : openMessage.text ? (
-                      <pre className="whitespace-pre-wrap p-6 text-[15px] leading-7 font-sans text-white/90" style={{ minHeight: "60vh" }}>{openMessage.text}</pre>
+                      <pre className="whitespace-pre-wrap p-6 text-[15px] leading-7 font-sans text-gray-900 bg-white" style={{ minHeight: "60vh" }}>{openMessage.text}</pre>
                     ) : (
-                      <p className="p-5 text-sm text-white/55 italic">
+                      <p className="p-5 text-sm text-gray-600 italic">
                         (Aucun corps texte/HTML lisible — le message contient peut-être uniquement des pièces jointes ou un format binaire.)
                       </p>
                     )}
@@ -748,15 +912,15 @@ export function MailboxPage() {
       <AnimatePresence>
         {accountModal && (
           <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 backdrop-blur-sm p-4 overflow-y-auto"
+            className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 backdrop-blur-sm p-4 overflow-y-auto"
             onClick={(e) => e.target === e.currentTarget && setAccountModal(null)}>
             <motion.div initial={{ scale: 0.95, y: 16 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.95 }}
-              className="my-8 w-full max-w-2xl rounded-3xl border border-white/10 bg-[#0f1012] shadow-2xl overflow-hidden">
-              <div className="border-b border-white/[0.07] px-6 py-4 flex items-center justify-between">
-                <h3 className="font-display text-lg font-bold text-white">
+              className="my-8 w-full max-w-2xl rounded-3xl border border-gray-200 bg-white text-gray-900 shadow-2xl overflow-hidden">
+              <div className="border-b border-gray-200 px-6 py-4 flex items-center justify-between bg-gray-50">
+                <h3 className="font-display text-lg font-bold text-gray-900">
                   {accountModal === "create" ? "Nouveau compte mail LWS" : "Modifier le compte mail"}
                 </h3>
-                <button onClick={() => setAccountModal(null)} className="text-white/55 hover:text-white transition text-xl">×</button>
+                <button onClick={() => setAccountModal(null)} className="text-gray-500 hover:text-gray-900 transition text-xl">×</button>
               </div>
 
               <div className="p-6 space-y-4 max-h-[70vh] overflow-y-auto">
@@ -774,7 +938,7 @@ export function MailboxPage() {
                 <div>
                   <label className={lbl}>Mot de passe IMAP/SMTP {accountModal === "edit" ? "(laisser vide pour ne pas changer)" : "*"}</label>
                   <input type="password" autoComplete="new-password" value={form.password ?? ""} onChange={(e) => setForm((f) => ({ ...f, password: e.target.value }))} className={inp} />
-                  <p className="text-[11px] text-white/40 mt-1">Stocké chiffré AES-256-GCM. Côté LWS : panneau Webmail / Comptes mail → mot de passe associé à l'adresse.</p>
+                  <p className="text-[11px] text-gray-500 mt-1">Stocké chiffré AES-256-GCM. Côté LWS : panneau Webmail / Comptes mail → mot de passe associé à l'adresse.</p>
                 </div>
 
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
@@ -787,8 +951,8 @@ export function MailboxPage() {
                     <input type="number" value={String(form.imap_port ?? 993)} onChange={(e) => setForm((f) => ({ ...f, imap_port: +e.target.value }))} className={inp} />
                   </div>
                 </div>
-                <label className="flex items-center gap-2 text-sm text-white/80">
-                  <input type="checkbox" checked={!!form.imap_secure} onChange={(e) => setForm((f) => ({ ...f, imap_secure: e.target.checked }))} className="h-4 w-4 rounded border-white/20" />
+                <label className="flex items-center gap-2 text-sm text-gray-800">
+                  <input type="checkbox" checked={!!form.imap_secure} onChange={(e) => setForm((f) => ({ ...f, imap_secure: e.target.checked }))} className="h-4 w-4 rounded border-gray-300" />
                   IMAP sécurisé (SSL/TLS — recommandé port 993)
                 </label>
 
@@ -802,21 +966,21 @@ export function MailboxPage() {
                     <input type="number" value={String(form.smtp_port ?? 465)} onChange={(e) => setForm((f) => ({ ...f, smtp_port: +e.target.value }))} className={inp} />
                   </div>
                 </div>
-                <label className="flex items-center gap-2 text-sm text-white/80">
-                  <input type="checkbox" checked={!!form.smtp_secure} onChange={(e) => setForm((f) => ({ ...f, smtp_secure: e.target.checked }))} className="h-4 w-4 rounded border-white/20" />
+                <label className="flex items-center gap-2 text-sm text-gray-800">
+                  <input type="checkbox" checked={!!form.smtp_secure} onChange={(e) => setForm((f) => ({ ...f, smtp_secure: e.target.checked }))} className="h-4 w-4 rounded border-gray-300" />
                   SMTP sécurisé (SSL/TLS — recommandé port 465)
                 </label>
 
                 {accountModal === "edit" && (
-                  <label className="flex items-center gap-2 text-sm text-white/80">
-                    <input type="checkbox" checked={!!form.active} onChange={(e) => setForm((f) => ({ ...f, active: e.target.checked }))} className="h-4 w-4 rounded border-white/20" />
+                  <label className="flex items-center gap-2 text-sm text-gray-800">
+                    <input type="checkbox" checked={!!form.active} onChange={(e) => setForm((f) => ({ ...f, active: e.target.checked }))} className="h-4 w-4 rounded border-gray-300" />
                     Compte actif
                   </label>
                 )}
               </div>
 
-              <div className="border-t border-white/[0.07] px-6 py-4 flex flex-wrap gap-3">
-                <button onClick={() => setAccountModal(null)} className="flex-1 rounded-xl border border-white/10 py-3 text-sm text-white/50 hover:text-white transition">
+              <div className="border-t border-gray-200 px-6 py-4 flex flex-wrap gap-3 bg-gray-50">
+                <button onClick={() => setAccountModal(null)} className={`flex-1 ${btnGhost} py-3`}>
                   Annuler
                 </button>
                 {accountModal === "edit" && (
@@ -842,25 +1006,25 @@ export function MailboxPage() {
       <AnimatePresence>
         {composeOpen && (
           <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 flex items-start justify-center bg-black/70 backdrop-blur-sm p-4 overflow-y-auto"
+            className="fixed inset-0 z-50 flex items-start justify-center bg-black/40 backdrop-blur-sm p-4 overflow-y-auto"
             onClick={(e) => e.target === e.currentTarget && setComposeOpen(false)}>
             <motion.div initial={{ scale: 0.96, y: 16 }} animate={{ scale: 1, y: 0 }} exit={{ scale: 0.96 }}
-              className="my-8 w-full max-w-3xl rounded-3xl border border-white/10 bg-[#0f1012] shadow-2xl overflow-hidden">
-              <div className="border-b border-white/[0.07] px-6 py-4 flex items-center justify-between">
-                <h3 className="font-display text-lg font-bold text-white">
+              className="my-8 w-full max-w-3xl rounded-3xl border border-gray-200 bg-white text-gray-900 shadow-2xl overflow-hidden">
+              <div className="border-b border-gray-200 px-6 py-4 flex items-center justify-between bg-gray-50">
+                <h3 className="font-display text-lg font-bold text-gray-900">
                   {compose.in_reply_to ? "Réponse" : (compose.subject.startsWith("Tr ") ? "Transférer" : "Nouveau message")}
                 </h3>
-                <button onClick={() => setComposeOpen(false)} className="text-white/55 hover:text-white transition text-xl">×</button>
+                <button onClick={() => setComposeOpen(false)} className="text-gray-500 hover:text-gray-900 transition text-xl">×</button>
               </div>
 
               <div className="p-6 space-y-4 max-h-[70vh] overflow-y-auto">
-                <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-4 py-2.5 text-xs text-white/55">
-                  De : <span className="font-semibold text-white/85">{activeAccount?.label ?? "—"}</span>
-                  <span className="text-white/45"> &lt;{activeAccount?.email ?? "—"}&gt;</span>
+                <div className="rounded-xl border border-gray-200 bg-gray-50 px-4 py-2.5 text-xs text-gray-600">
+                  De : <span className="font-semibold text-gray-900">{activeAccount?.label ?? "—"}</span>
+                  <span className="text-gray-500"> &lt;{activeAccount?.email ?? "—"}&gt;</span>
                 </div>
 
                 <div>
-                  <label className={lbl}>À * <span className="font-normal text-white/35">(plusieurs adresses séparées par virgule)</span></label>
+                  <label className={lbl}>À * <span className="font-normal text-gray-400">(plusieurs adresses séparées par virgule)</span></label>
                   <input value={compose.to} onChange={(e) => setCompose((c) => ({ ...c, to: e.target.value }))} className={inp} placeholder="prenom@exemple.com, autre@exemple.com" />
                 </div>
 
@@ -889,22 +1053,22 @@ export function MailboxPage() {
                     className={inp + " resize-y min-h-[260px] font-mono text-xs"}
                     placeholder="Bonjour,&#10;&#10;…"
                   />
-                  <p className="text-[11px] text-white/40 mt-1">Texte brut. Pour réponse : le message original est cité au format quoté ci-dessous.</p>
+                  <p className="text-[11px] text-gray-500 mt-1">Texte brut. Pour réponse : le message original est cité au format quoté ci-dessous.</p>
                 </div>
 
                 {sendResult && (
                   <div className={`rounded-xl px-4 py-3 text-sm ${
                     sendResult.kind === "ok"
-                      ? "border border-lime/30 bg-lime/10 text-lime"
-                      : "border border-coral/30 bg-coral/10 text-coral"
+                      ? "border border-green-300 bg-green-50 text-green-800"
+                      : "border border-coral/40 bg-red-50 text-coral"
                   }`}>
                     {sendResult.text}
                   </div>
                 )}
               </div>
 
-              <div className="border-t border-white/[0.07] px-6 py-4 flex gap-3">
-                <button onClick={() => setComposeOpen(false)} className="flex-1 rounded-xl border border-white/10 py-3 text-sm text-white/50 hover:text-white transition">
+              <div className="border-t border-gray-200 px-6 py-4 flex gap-3 bg-gray-50">
+                <button onClick={() => setComposeOpen(false)} className={`flex-1 ${btnGhost} py-3`}>
                   Annuler
                 </button>
                 <button onClick={sendCompose} disabled={sending} className="flex-1 rounded-xl bg-coral py-3 text-sm font-bold text-white hover:brightness-110 transition disabled:opacity-40">
